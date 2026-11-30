@@ -299,12 +299,14 @@ export function createEngine({ cfgFn, store, kraken, brain, notify, log = consol
 		};
 	}
 
-	function validateOpen(o, { cfg, val, cash, feePct, openAssets, slots, info, price, risk }) {
+	function validateOpen(o, { cfg, val, cash, feePct, openAssets, slots, info, price, risk, md }) {
 		if (!cfg.universe.includes(o.asset)) return "asset not in universe";
 		if (openAssets.has(o.asset)) return "already holding this asset";
 		if (slots <= 0) return "no free position slots";
 		if (!info) return "no Kraken pair info";
 		if (!price) return "no price";
+		const hot = [["1h", md?.rsi_14_1h], ["4h", md?.rsi_14_4h]].find(([, r]) => Number(r) > cfg.maxEntryRsi);
+		if (hot) return `${hot[0]} RSI ${hot[1]} above ${cfg.maxEntryRsi}: no entries into an overbought move`;
 		const rtPct = feePct * 2 * 100;
 		const sl = Number(o.stop_loss_pct), tp = Number(o.take_profit_pct), hold = Number(o.max_hold_hours);
 		if (!(sl >= 0.75 && sl <= 12)) return `stop ${sl}% outside 0.75–12%`;
@@ -447,7 +449,7 @@ export function createEngine({ cfgFn, store, kraken, brain, notify, log = consol
 		for (const o of decision.opens || []) {
 			const base = { action: "open", asset: o.asset, conviction: o.conviction, horizon: o.horizon, entry_type: o.entry_type || "full" };
 			if (fund.halted && fund.status === "active") { results.push({ ...base, status: "rejected", reason: `fund halted: ${fund.halted_reason}` }); continue; }
-			const v = validateOpen(o, { cfg, val, cash, feePct, openAssets, slots, info: info[o.asset], price: prices[o.asset], risk });
+			const v = validateOpen(o, { cfg, val, cash, feePct, openAssets, slots, info: info[o.asset], price: prices[o.asset], risk, md: ctx.market_data_hourly_kraken?.[o.asset] });
 			if (typeof v === "string") { results.push({ ...base, status: "rejected", reason: v }); continue; }
 			if (!live) {
 				results.push({ ...base, status: "would_open", usd: r2(v.cost), size_pct: v.sizePct, halved: v.halved, stop_loss_pct: v.sl, take_profit_pct: v.tp, max_hold_hours: v.hold, signal_basis: o.signal_basis });
