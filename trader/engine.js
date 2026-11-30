@@ -65,6 +65,23 @@ export function createEngine({ cfgFn, store, kraken, brain, notify, log = consol
 		return Object.keys(fields).length ? store.updateFund(fields) : fund;
 	}
 
+	// ── order execution ─────────────────────────────────────────────────────
+	/**
+	 * kind: "entry" (maker only unless KRAKEN_AI_ENTRY_FALLBACK=market), "exit" (maker, then market
+	 * for whatever's left) or "urgent" (market straight away — stop-losses don't wait for a fill).
+	 */
+	function placeOrder({ info, side, volume, kind }) {
+		const cfg = cfgFn();
+		if (cfg.orderType === "market" || kind === "urgent") {
+			return kraken.marketOrder({ pair: info.pair, side, volume, lotDecimals: info.lotDecimals });
+		}
+		return kraken.makerOrder({
+			pair: info.pair, side, volume, lotDecimals: info.lotDecimals, priceDecimals: info.priceDecimals,
+			minVolume: info.ordermin, attempts: cfg.limitAttempts, waitMs: cfg.limitWaitSec * 1000,
+			fallback: kind === "entry" ? cfg.entryFallback : "market",
+		});
+	}
+
 	// ── closing a position ───────────────────────────────────────────────────
 	async function closeTrade(trade, reason, note) {
 		const info = (await kraken.pairInfo([trade.asset]))[trade.asset];
@@ -81,7 +98,7 @@ export function createEngine({ cfgFn, store, kraken, brain, notify, log = consol
 				pnl_usd: exitValue - basis, pnl_pct: basis > 0 ? (exitValue / basis - 1) * 100 : 0,
 			});
 		}
-		const fill = await kraken.marketOrder({ pair: info.pair, side: "sell", volume: qty, lotDecimals: info.lotDecimals });
+		const fill = await placeOrder({ info, side: "sell", volume: qty, kind: reason === "stop_loss" ? "urgent" : "exit" });
 		const proceeds = fill.cost - fill.fee;
 		await store.adjustCash(proceeds, fill.fee);
 		const remaining = trade.qty - fill.volExec;
@@ -235,11 +252,13 @@ export function createEngine({ cfgFn, store, kraken, brain, notify, log = consol
 
 	async function buildContext(fund, open, cfg, hypotheticalCash) {
 		const assets = [...new Set([...cfg.universe, ...open.map((t) => t.asset)])];
-		const [market, prices, feePct, recentClosed, prevRuns, history, closedStats, risk] = await Promise.all([
-			kraken.marketData(cfg.universe), priceMap(assets), kraken.takerFee(), store.closedTrades(10),
+		const [market, prices, fees, recentClosed, prevRuns, history, closedStats, risk] = await Promise.all([
+			kraken.marketData(cfg.universe), priceMap(assets), kraken.fees(), store.closedTrades(10),
 			store.recentDecisions(6), store.decisionCount(), store.allClosedStats(), riskMode(),
 		]);
 		for (const a of cfg.universe) if (market[a]?.price) prices[a] = market[a].price;
+		// Per-side cost the guardrails plan with: maker in, maker-or-taker out (stops pay taker).
+		const feePct = cfg.orderType === "limit" ? (fees.maker + fees.taker) / 2 : fees.taker;
 		const effFund = hypotheticalCash != null ? { ...fund, cash_usd: hypotheticalCash } : fund;
 		const val = valuation(effFund, open, prices);
 		const units = fund.status === "active" ? fundUnits(fund) : (hypotheticalCash || val.equity);
@@ -280,7 +299,7 @@ export function createEngine({ cfgFn, store, kraken, brain, notify, log = consol
 			previous_runs: prevRuns.filter((d) => !d.error).map((d) => previousRun(d, prices)),
 			market_data_hourly_kraken: market,
 		};
-		return { ctx, val, prices, feePct, risk };
+		return { ctx, val, prices, feePct, fees, risk };
 	}
 
 	/** Compact view of an earlier decision + how each coin moved since, so the model can grade its own calls. */
@@ -345,12 +364,12 @@ export function createEngine({ cfgFn, store, kraken, brain, notify, log = consol
 			hypothetical = (await buildSeedPlan().catch(() => ({ est_total_usd: 0 }))).est_total_usd || 1000;
 		}
 		const open = fund.status === "active" ? await store.openTrades() : [];
-		const { ctx, val, prices, feePct, risk } = await buildContext(fund, open, cfg, hypothetical);
+		const { ctx, val, prices, feePct, fees, risk } = await buildContext(fund, open, cfg, hypothetical);
 
 		let decision, model;
 		try {
 			({ parsed: decision, model } = await brain.decide({
-				cfg, feePct,
+				cfg, feePct, fees,
 				userContent: `Decide this run's trades (trigger: ${trigger}). Data:\n${JSON.stringify(ctx, null, 1)}`,
 			}));
 		} catch (e) {
@@ -432,8 +451,8 @@ export function createEngine({ cfgFn, store, kraken, brain, notify, log = consol
 			}
 			if (cost * (1 + feePct) > exchangeUsd) { reject(`exchange USD balance $${exchangeUsd.toFixed(2)} too low`); continue; }
 			try {
-				const fill = await kraken.marketOrder({ pair: pi.pair, side: "buy", volume: qty, lotDecimals: pi.lotDecimals });
-				if (!(fill.volExec > 0)) throw new Error(`order ${fill.status}, nothing filled`);
+				const fill = await placeOrder({ info: pi, side: "buy", volume: qty, kind: "entry" });
+				if (!(fill.volExec > 0)) { results.push({ ...base, status: "not_filled", reason: `limit order didn't fill after ${cfg.limitAttempts} tries; not chasing` }); continue; }
 				await store.adjustCash(-(fill.cost + fill.fee), fill.fee);
 				const newQty = t.qty + fill.volExec, newCost = t.cost_usd + fill.cost;
 				const updated = await store.updateTrade(t.id, {
@@ -458,8 +477,8 @@ export function createEngine({ cfgFn, store, kraken, brain, notify, log = consol
 			}
 			if (v.cost * (1 + feePct) > exchangeUsd) { results.push({ ...base, status: "rejected", reason: `exchange USD balance $${exchangeUsd.toFixed(2)} too low` }); continue; }
 			try {
-				const fill = await kraken.marketOrder({ pair: info[o.asset].pair, side: "buy", volume: v.qty, lotDecimals: info[o.asset].lotDecimals });
-				if (!(fill.volExec > 0)) throw new Error(`order ${fill.status}, nothing filled`);
+				const fill = await placeOrder({ info: info[o.asset], side: "buy", volume: v.qty, kind: "entry" });
+				if (!(fill.volExec > 0)) { results.push({ ...base, status: "not_filled", reason: `limit order didn't fill after ${cfg.limitAttempts} tries; not chasing` }); continue; }
 				const entry = fill.avgPrice || prices[o.asset];
 				await store.adjustCash(-(fill.cost + fill.fee), fill.fee);
 				const t = await store.insertTrade({

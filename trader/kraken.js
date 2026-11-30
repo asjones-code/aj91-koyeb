@@ -32,6 +32,7 @@ export function createKraken({ krakenPrivatePost, krakenPublicGet, krakenUsdPric
 		lotDecimals: Number(info.lot_decimals ?? 8),
 		ordermin: Number(info.ordermin ?? 0),
 		costmin: Number(info.costmin ?? 0),
+		priceDecimals: Number(info.pair_decimals ?? 5),
 		online: !info.status || info.status === "online",
 	});
 	/** { asset: {pair, lotDecimals, ordermin, costmin, online} } for assets that have a USD pair. */
@@ -69,41 +70,55 @@ export function createKraken({ krakenPrivatePost, krakenPublicGet, krakenUsdPric
 	};
 
 	// ── spot-only orders ──────────────────────────────────────────────────────
-	const ALLOWED_KEYS = ["pair", "type", "ordertype", "volume", "oflags"];
-	/** The ONLY way an order is built. Fixed keys; no leverage/margin fields can exist. */
-	function buildSpotOrder({ pair, side, volume, lotDecimals }) {
+	const ALLOWED_KEYS = ["pair", "type", "ordertype", "volume", "oflags", "price"];
+	/**
+	 * The ONLY way an order is built. Fixed keys; no leverage/margin fields can exist.
+	 * With `price` it's a post-only limit (maker) order: Kraken cancels it rather than let it take liquidity.
+	 */
+	function buildSpotOrder({ pair, side, volume, lotDecimals, price, priceDecimals }) {
 		if (side !== "buy" && side !== "sell") throw new Error(`invalid side ${side}`);
 		if (typeof pair !== "string" || !/^[A-Z0-9]{5,12}$/.test(pair)) throw new Error(`invalid pair ${pair}`);
 		if (!(volume > 0) || !Number.isFinite(volume)) throw new Error(`invalid volume ${volume}`);
 		const params = {
 			pair,
 			type: side,
-			ordertype: "market",
+			ordertype: price != null ? "limit" : "market",
 			volume: volume.toFixed(lotDecimals ?? 8),
 			// Charge the fee in USD on both sides so coin quantities stay exact.
-			oflags: "fciq",
+			oflags: price != null ? "fciq,post" : "fciq",
 		};
+		if (price != null) {
+			if (!(price > 0) || !Number.isFinite(price)) throw new Error(`invalid price ${price}`);
+			params.price = price.toFixed(priceDecimals ?? 5);
+		}
 		if (Object.keys(params).some((k) => !ALLOWED_KEYS.includes(k))) throw new Error("order guard: unexpected field");
 		return params;
 	}
+
+	const DONE = ["closed", "canceled", "expired"];
+	const parseOrder = (o) => ({
+		status: o.status,
+		volExec: Number(o.vol_exec) || 0,
+		cost: Number(o.cost) || 0,
+		fee: Number(o.fee) || 0,
+		avgPrice: Number(o.price) || 0,
+	});
+	const queryOrder = async (txid) => {
+		const o = (await priv("/0/private/QueryOrders", { txid, trades: "false" }))?.[txid];
+		return o ? parseOrder(o) : null;
+	};
 
 	/** Poll QueryOrders until closed; returns {status, volExec, cost, fee, avgPrice} or null. */
 	async function getFill(txid, { tries = 8, delayMs = 1000 } = {}) {
 		let last = null;
 		for (let i = 0; i < tries; i++) {
 			if (i) await sleep(delayMs);
-			let o;
-			try { o = (await priv("/0/private/QueryOrders", { txid, trades: "false" }))?.[txid]; }
+			let f;
+			try { f = await queryOrder(txid); }
 			catch (e) { if (i === tries - 1) throw e; continue; }
-			if (!o) continue;
-			last = {
-				status: o.status,
-				volExec: Number(o.vol_exec) || 0,
-				cost: Number(o.cost) || 0,
-				fee: Number(o.fee) || 0,
-				avgPrice: Number(o.price) || 0,
-			};
-			if (["closed", "canceled", "expired"].includes(o.status)) return last;
+			if (!f) continue;
+			last = f;
+			if (DONE.includes(f.status)) return last;
 		}
 		return last;
 	}
@@ -116,7 +131,60 @@ export function createKraken({ krakenPrivatePost, krakenPublicGet, krakenUsdPric
 		if (!txid) throw new Error("Kraken returned no txid");
 		const fill = await getFill(txid);
 		if (!fill) throw new Error(`order ${txid} sent but fill could not be read — reconcile manually`);
-		return { txid, ...fill };
+		return { txid, ...fill, market: true };
+	}
+
+	/** Best bid/ask from the public ticker. */
+	async function bookTop(pair) {
+		const t = Object.values(await pub("/0/public/Ticker", { pair }))[0];
+		const bid = Number(t?.b?.[0]), ask = Number(t?.a?.[0]);
+		if (!(bid > 0 && ask > 0)) throw new Error(`no book for ${pair}`);
+		return { bid, ask };
+	}
+
+	/**
+	 * Maker-first order: a post-only limit at the near side of the book (best bid to buy, best ask
+	 * to sell), re-quoted up to `attempts` times, each resting `waitMs`. Whatever is left is filled
+	 * at market when fallback is "market", or when a partial fill would sit below `minVolume`
+	 * (Kraken's per-coin minimum, so the position can be sold later). Returns one combined fill.
+	 */
+	async function makerOrder({ pair, side, volume, lotDecimals, priceDecimals, minVolume = 0,
+		attempts = 3, waitMs = 30_000, pollMs = 3_000, fallback = "none" }) {
+		const fills = [];
+		const filled = () => fills.reduce((s, f) => s + f.volExec, 0);
+		const left = () => floorTo(volume - filled(), lotDecimals);
+		for (let i = 0; i < attempts && left() > 0 && left() >= minVolume; i++) {
+			const { bid, ask } = await bookTop(pair);
+			const params = buildSpotOrder({ pair, side, volume: left(), lotDecimals, price: side === "buy" ? bid : ask, priceDecimals });
+			const txid = (await priv("/0/private/AddOrder", params))?.txid?.[0];
+			if (!txid) throw new Error("Kraken returned no txid");
+			const deadline = Date.now() + waitMs;
+			let f = null;
+			while (Date.now() < deadline) {
+				await sleep(pollMs);
+				f = await queryOrder(txid).catch(() => f);
+				if (f && DONE.includes(f.status)) break; // filled, or post-only cancelled because price moved through
+			}
+			if (!f || !DONE.includes(f.status)) {
+				await priv("/0/private/CancelOrder", { txid }).catch(() => {}); // may have filled meanwhile
+				f = await getFill(txid);
+			}
+			if (!f) throw new Error(`limit order ${txid} sent but its state could not be read — reconcile manually`);
+			if (f.volExec > 0) fills.push({ txid, ...f });
+		}
+		const rest = left();
+		const stranded = filled() > 0 && filled() < minVolume;
+		if (rest > 0 && rest >= minVolume && (fallback === "market" || stranded)) {
+			fills.push(await marketOrder({ pair, side, volume: rest, lotDecimals }));
+		}
+		const volExec = filled(), cost = fills.reduce((s, f) => s + f.cost, 0);
+		return {
+			txid: fills.map((f) => f.txid).join(",") || null,
+			status: left() <= 0 ? "closed" : volExec > 0 ? "partial" : "unfilled",
+			volExec, cost, fee: fills.reduce((s, f) => s + f.fee, 0),
+			avgPrice: volExec > 0 ? cost / volExec : 0,
+			maker_fills: fills.filter((f) => !f.market).length, market_fills: fills.filter((f) => f.market).length,
+		};
 	}
 
 	async function balances() {
@@ -129,19 +197,21 @@ export function createKraken({ krakenPrivatePost, krakenPublicGet, krakenUsdPric
 		return out;
 	}
 
-	/** Taker fee as a fraction (e.g. 0.004). Falls back to 0.4% if unavailable. */
+	/** {taker, maker} fees as fractions (e.g. 0.004). Fall back to Kraken Pro's base tier if unavailable. */
 	let feeCache = null;
-	async function takerFee() {
-		if (feeCache && Date.now() - feeCache.at < 6 * 3600_000) return feeCache.fee;
-		let fee = 0.004;
+	async function fees() {
+		if (feeCache && Date.now() - feeCache.at < 6 * 3600_000) return feeCache.fees;
+		const out = { taker: 0.004, maker: 0.0025 };
 		try {
 			const r = await priv("/0/private/TradeVolume", { pair: "XBTUSD" });
-			const f = Object.values(r?.fees || {})[0];
-			if (f?.fee) fee = Number(f.fee) / 100;
-		} catch { /* keep default */ }
-		feeCache = { fee, at: Date.now() };
-		return fee;
+			const t = Object.values(r?.fees || {})[0], m = Object.values(r?.fees_maker || {})[0];
+			if (t?.fee) out.taker = Number(t.fee) / 100;
+			out.maker = m?.fee ? Number(m.fee) / 100 : Math.min(out.maker, out.taker);
+		} catch { /* keep defaults */ }
+		feeCache = { fees: out, at: Date.now() };
+		return out;
 	}
+	const takerFee = async () => (await fees()).taker;
 
 	const prices = (assets) => krakenUsdPrices(assets);
 
@@ -207,7 +277,7 @@ export function createKraken({ krakenPrivatePost, krakenPublicGet, krakenUsdPric
 		return { ...indicators(bars), hours_of_history: bars.length };
 	}
 
-	return { pairInfo, floorTo, buildSpotOrder, marketOrder, getFill, balances, takerFee, prices, marketData, marketSnapshot, usdPairs, tickerAll, ohlc, indicatorsFor, sleep };
+	return { pairInfo, floorTo, buildSpotOrder, marketOrder, makerOrder, bookTop, getFill, balances, takerFee, fees, prices, marketData, marketSnapshot, usdPairs, tickerAll, ohlc, indicatorsFor, sleep };
 }
 
 // ── pure indicator math (exported for tests) ─────────────────────────────────

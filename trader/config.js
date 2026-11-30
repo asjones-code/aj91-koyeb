@@ -35,6 +35,12 @@ export function traderConfig(env = process.env) {
 		minTradeUsd: Math.max(1, num("KRAKEN_AI_MIN_TRADE_USD", 10)),
 		maxHoldHours: clamp(num("KRAKEN_AI_MAX_HOLD_HOURS", 168), 1, 336),
 		// No new entry (full or starter) when the 1h or 4h RSI is above this — both LTC losses were bought at ~79.
+		// Orders: "limit" = post-only maker orders at the top of the book (stop-losses still go out at market);
+		// "market" = the old behaviour. An entry that doesn't fill is skipped unless the fallback is "market".
+		orderType: (env.KRAKEN_AI_ORDER_TYPE || "limit").toLowerCase() === "market" ? "market" : "limit",
+		limitAttempts: clamp(Math.round(num("KRAKEN_AI_LIMIT_ATTEMPTS", 3)), 1, 10),
+		limitWaitSec: clamp(num("KRAKEN_AI_LIMIT_WAIT_SEC", 30), 5, 300),
+		entryFallback: (env.KRAKEN_AI_ENTRY_FALLBACK || "none").toLowerCase() === "market" ? "market" : "none",
 		maxEntryRsi: clamp(num("KRAKEN_AI_MAX_ENTRY_RSI", 75), 50, 100),
 		maxDrawdown: clamp(num("KRAKEN_AI_MAX_DRAWDOWN", 0.15), 0.02, 0.9),
 		decisionHoursUtc: hours.length ? hours : [13, 21],
