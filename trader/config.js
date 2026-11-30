@@ -34,6 +34,8 @@ export function traderConfig(env = process.env) {
 		maxPositionPct: clamp(num("KRAKEN_AI_MAX_POSITION_PCT", 25), 1, 50),
 		minTradeUsd: Math.max(1, num("KRAKEN_AI_MIN_TRADE_USD", 10)),
 		maxHoldHours: clamp(num("KRAKEN_AI_MAX_HOLD_HOURS", 168), 1, 336),
+		// No new entry (full or starter) when the 1h or 4h RSI is above this — both LTC losses were bought at ~79.
+		maxEntryRsi: clamp(num("KRAKEN_AI_MAX_ENTRY_RSI", 75), 50, 100),
 		maxDrawdown: clamp(num("KRAKEN_AI_MAX_DRAWDOWN", 0.15), 0.02, 0.9),
 		decisionHoursUtc: hours.length ? hours : [13, 21],
 		reportHourUtc: clamp(Math.round(num("KRAKEN_AI_REPORT_HOUR_UTC", 12)), 0, 23),
