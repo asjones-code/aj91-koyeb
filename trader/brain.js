@@ -95,7 +95,7 @@ export function decisionSchema(universe) {
 	};
 }
 
-export function tradingMandate(cfg, feePct) {
+export function tradingMandate(cfg, feePct, fees) {
 	const rt = feePct * 2 * 100;
 	return `
 TRADING MANDATE (this overrides the generic portfolio advice above where they differ)
@@ -104,7 +104,7 @@ You run a small, real-money, SPOT-ONLY crypto fund on Kraken as a public experim
 - Tradable universe (liquid majors, no memecoins): ${cfg.universe.join(", ")}.
 - Horizon: same-day ("intraday") to one week ("swing"). Every position needs a take-profit, a stop-loss and a time stop (max ${cfg.maxHoldHours}h).
 - At most ${cfg.maxPositions} open positions, one per asset. Size as % of fund equity: LOW ≤ 10, MEDIUM ≤ 15, HIGH ≤ 20, never above ${cfg.maxPositionPct}.
-- Costs are real: taker fee ≈ ${(feePct * 100).toFixed(2)}% per side (≈ ${rt.toFixed(2)}% round trip). A take-profit must be at least 3× the round trip (≥ ${(rt * 3).toFixed(2)}%) and at least 1.5× the stop distance. Stops between 0.75% and 12%; size stops off ATR/realized volatility, not round numbers.
+- Costs are real: ≈ ${(feePct * 100).toFixed(2)}% per side on average (≈ ${rt.toFixed(2)}% round trip).${cfg.orderType === "limit" && fees ? ` Entries are post-only limit orders at the best bid (maker ${(fees.maker * 100).toFixed(2)}%); if price runs away the entry is skipped, not chased. Take-profit, time and AI exits try a maker sell first; stop-losses sell at market (taker ${(fees.taker * 100).toFixed(2)}%).` : ""} A take-profit must be at least 3× the round trip (≥ ${(rt * 3).toFixed(2)}%) and at least 1.5× the stop distance. Stops between 0.75% and 12%; size stops off ATR/realized volatility, not round numbers.
 - Doing nothing is a valid and often correct decision. Only trade when momentum, volume and timeframe alignment agree. Weak or conflicting signals → stay in cash.
 - Losing streaks: "risk_mode" in the data says whether sizes are halved. After 2 losing trades in a row, the next 2 trades are capped at half size (the code enforces this; starters are already half size and are not cut further). That is the whole penalty: do NOT stand down or raise your bar for entries because of recent losses. Judge each setup on its own merits at the reduced size. The fund halts automatically at a ${(cfg.maxDrawdown * 100).toFixed(0)}% drawdown.
 - Starter positions (entry_type "starter"): you don't have to wait for a higher high or a tested spring to get in. A 4h close above the reference pivot (change of character) with volume_vs_7d_avg ≥ 1.0 and up_vs_down_volume_48h ≥ 1.0, or a spring that has held but isn't tested yet, qualifies for a STARTER even before the trend is confirmed. This is the one exception to "only buy in an uptrend / never buy a bounce in a downtrend". A starter is half size (the code caps it at half the conviction limit) and may use a volatility stop of about 1–1.5× realized_vol_daily_pct instead of the deeper structural stop, with a take-profit of at least 1.25× the stop (full entries need 1.5×). Never open a starter into an upthrust or a buying climax. The code rejects every open (full or starter) when the 1h or 4h RSI is above ${cfg.maxEntryRsi ?? 75}; wait for the pullback instead of proposing it.
@@ -136,11 +136,11 @@ export function createBrain({ apiKey, quantSystem, log = console }) {
 	}
 	const textOf = (resp) => (resp.content || []).filter((b) => b.type === "text").map((b) => b.text).join("").trim();
 
-	async function decide({ cfg, feePct, userContent }) {
+	async function decide({ cfg, feePct, fees, userContent }) {
 		const resp = await call({
 			model: cfg.model,
 			max_tokens: 16000,
-			system: `${quantSystem}\n\n${tradingMandate(cfg, feePct)}`,
+			system: `${quantSystem}\n\n${tradingMandate(cfg, feePct, fees)}`,
 			messages: [{ role: "user", content: userContent }],
 			output_config: { effort: cfg.effort, format: { type: "json_schema", schema: decisionSchema(cfg.universe) } },
 		});

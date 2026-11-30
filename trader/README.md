@@ -8,6 +8,7 @@ A small, real-money, **spot-only** crypto fund on Kraken run by Claude, framed a
 2. **Decisions (13:05 and 21:05 UTC).** The server computes indicators from Kraken hourly OHLC for the 9-coin universe (24h/7d/30d returns, volume vs 7d average, realized vol, ATR, RSI 1h/4h, distance from 4h SMA20/50, 7d high/low, strength vs BTC) and asks the model, using the `quant-analyst` framework plus a trading mandate, for opens, closes and stop/target adjustments as structured JSON.
 3. **Guardrails in code** (the model can't override them): universe only, one position per coin, ≤ `KRAKEN_AI_MAX_POSITIONS`, size ≤ 10/15/20% by LOW/MEDIUM/HIGH conviction and ≤ `KRAKEN_AI_MAX_POSITION_PCT`, stop 0.75–12%, target ≥ 1.5× stop and ≥ 3× round-trip fees, time stop ≤ `KRAKEN_AI_MAX_HOLD_HOURS`, stops can only be raised, buys capped by fund cash *and* the real exchange USD balance.
    - **Starters and adds.** A change-of-character break (4h close above the reference pivot on ≥1× volume with up/down volume ≥1) or a held-but-untested spring can open a *starter*: half the conviction cap, a volatility stop allowed, target ≥ 1.25× stop (full entries need 1.5×). On small funds a starter is bumped up to Kraken's per-coin minimum if that still fits the full cap. Once the retest holds and the starter is in profit (checked on the live price), the model can *add* once to bring it to a full position. Never into a loser.
+   - **Maker-first orders.** Entries are post-only limit orders at the best bid, re-quoted up to `KRAKEN_AI_LIMIT_ATTEMPTS` times (each resting `KRAKEN_AI_LIMIT_WAIT_SEC`). If the price runs away the entry is skipped (`not_filled`), never chased, unless `KRAKEN_AI_ENTRY_FALLBACK=market`. A partial fill below Kraken's per-coin minimum is topped up at market so the position can be sold later. Take-profit, time and AI exits try a maker sell at the best ask, then sell any remainder at market. Stop-losses sell at market straight away. `KRAKEN_AI_ORDER_TYPE=market` restores the old behaviour.
    - **No overbought entries.** Any open, full or starter, is rejected when the 1h or 4h RSI is above `KRAKEN_AI_MAX_ENTRY_RSI` (75). Both early LTC losses were bought at a 4h RSI near 79.
    - **Losing streaks.** After 2 losing trades in a row, the next 2 trades opened are capped at half size (applied once, never stacked with the starter halving). No stand-down: the model is told so and sees `risk_mode` in its data.
 4. **Risk monitor (every 15 min, no model call).** Sells on stop-loss, take-profit or time stop, and halts new trades at a `KRAKEN_AI_MAX_DRAWDOWN` drawdown from peak (email alert; resume from the panel).
@@ -38,6 +39,10 @@ A small, real-money, **spot-only** crypto fund on Kraken run by Claude, framed a
 | `KRAKEN_AI_MAX_POSITION_PCT` | `25` | hard cap per position, % of equity |
 | `KRAKEN_AI_MIN_TRADE_USD` | `10` | |
 | `KRAKEN_AI_MAX_HOLD_HOURS` | `168` | time stop ceiling (1 week) |
+| `KRAKEN_AI_ORDER_TYPE` | `limit` | `limit` = post-only maker orders (stops still at market); `market` = all market orders |
+| `KRAKEN_AI_LIMIT_ATTEMPTS` | `3` | times a limit order is re-quoted at the new top of book |
+| `KRAKEN_AI_LIMIT_WAIT_SEC` | `30` | how long each limit order rests before it's cancelled |
+| `KRAKEN_AI_ENTRY_FALLBACK` | `none` | `market` = buy the unfilled part of an entry at market instead of skipping it |
 | `KRAKEN_AI_MAX_ENTRY_RSI` | `75` | no new entries when the 1h or 4h RSI is above this |
 | `KRAKEN_AI_MAX_DRAWDOWN` | `0.15` | halt new trades at this drawdown |
 | `KRAKEN_AI_DECISION_HOURS_UTC` | `13,21` | decision runs at :05 |
