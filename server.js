@@ -2808,6 +2808,7 @@ Respond with ONLY valid JSON, no markdown or explanation:
 	else if (pathname === "/crypto/terminal") pathToServe = "/terminal.html";
 	else if (pathname === "/marginalia" || pathname === "/reading-notes" || pathname === "/reading_notes") pathToServe = "/reading_notes.html";
 	else if (pathname === "/tools" || pathname === "/tools/" || pathname === "/tools/invoice") pathToServe = "/tools.html";
+	else if (pathname === "/cuba" || pathname === "/cuba/") pathToServe = "/cuba.html";
 	const status = await serveStatic(res, pathToServe, method);
 	if (status !== 200) {
 		const code = status === 404 ? 404 : status === 403 ? 403 : 500;
